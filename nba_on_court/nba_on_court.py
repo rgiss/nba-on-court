@@ -17,6 +17,43 @@ from polyleven import levenshtein
 
 warnings.filterwarnings('ignore')
 
+def _convert_clock_to_pcttimestamp(data: pd.DataFrame, column: str) -> pd.Series:
+    """Convert PT12M00.00S format to 12:00 format for pbp v3 data
+
+    Args:
+        data (pd.DataFrame): play-by-play data from stats.nba.com
+        column (str): name of column with clock time
+
+    Returns:
+        pd.Series: formatted time strings (MM:SS)
+    """
+    # Don't modify the original dataframe's columns
+    column_upper = column.upper()
+    
+    def convert_single(clock_str):
+        if pd.isna(clock_str):
+            return '0:00'
+        
+        # Remove 'PT' prefix and 'S' suffix
+        clock_str = str(clock_str).replace('PT', '').replace('S', '')
+        
+        # Split by 'M' to get minutes and seconds
+        parts = clock_str.split('M')
+        
+        if len(parts) == 2:
+            minutes = int(parts[0])
+            seconds = int(float(parts[1]))
+            return f"{minutes}:{seconds:02d}"
+        else:
+            return '0:00'
+    
+    # Use the column directly without uppercasing all columns
+    if column_upper in data.columns:
+        return data[column_upper].apply(convert_single)
+    elif column in data.columns:
+        return data[column].apply(convert_single)
+    else:
+        raise ValueError(f"Column '{column}' not found in dataframe")
 
 def _convert_timestring_to_second(data: pd.DataFrame, column: str) -> pd.Series:
     """Converting a string of game time into a numeric of seconds from the start of the game.
@@ -28,6 +65,8 @@ def _convert_timestring_to_second(data: pd.DataFrame, column: str) -> pd.Series:
     Returns:
         pd.Series: seconds from start of game
     """
+    # Make a copy to avoid modifying the original
+    data = data.copy()
     data.columns = [x.upper() for x in data.columns]
     s = data.loc[:, column].str.split(pat=":", expand=True).astype('int32')
     s.columns = ["MIN", "SEC"]
@@ -36,6 +75,125 @@ def _convert_timestring_to_second(data: pd.DataFrame, column: str) -> pd.Series:
                           for (minute, sec, period) in zip(s["MIN"], s["SEC"], data["PERIOD"])])
     return timegame
 
+
+def _detect_pbp_version(data: pd.DataFrame) -> str:
+    """Detect if play-by-play data is v2 or v3 format.
+    
+    Args:
+        data (pd.DataFrame): play-by-play data from stats.nba.com
+    
+    Returns:
+        str: 'v2' or 'v3' indicating the API version
+    """
+    data.columns = [x.upper() for x in data.columns]
+    
+    # v3 indicators
+    has_clock = "CLOCK" in data.columns
+    has_actiontype = "ACTIONTYPE" in data.columns
+    has_personid = "PERSONID" in data.columns
+    
+    # v2 indicators
+    has_pctimestring = "PCTIMESTRING" in data.columns
+    has_eventmsgtype = "EVENTMSGTYPE" in data.columns
+    has_player2id = "PLAYER2_ID" in data.columns
+    
+    # Determine version based on column presence
+    if has_clock and has_actiontype:
+        return "v3"
+    elif has_pctimestring and has_eventmsgtype:
+        return "v2"
+    else:
+        # Score based approach for ambiguous cases
+        v3_score = has_clock + has_actiontype + has_personid
+        v2_score = has_pctimestring + has_eventmsgtype + has_player2id
+        
+        if v3_score > v2_score:
+            return "v3"
+        elif v2_score > v3_score:
+            return "v2"
+        else:
+            raise ValueError("Unable to determine play-by-play version from columns")
+
+
+def _extract_incoming_player_v3(description: str) -> Optional[str]:
+    """Extract incoming player's last name from v3 substitution description.
+    
+    Args:
+        description (str): Substitution description from v3 play-by-play
+    
+    Returns:
+        Optional[str]: Last name of incoming player, or None if not found
+    
+    Examples:
+        >>> _extract_incoming_player_v3("SUB: Curry FOR Thompson")
+        'Curry'
+        >>> _extract_incoming_player_v3("SUB: James FOR Davis")
+        'James'
+    """
+    if pd.isna(description):
+        return None
+    
+    # Pattern: "SUB: NAME1 FOR NAME2" where NAME1 is coming IN, NAME2 is going OUT
+    match = re.search(r'SUB:\s*(\S+)\s+FOR\s+(\S+)', str(description), re.IGNORECASE)
+    if match:
+        incoming_lastname = match.group(1)
+        return incoming_lastname
+    
+    return None
+
+
+def _build_lastname_lookup(data: pd.DataFrame, team_id: int) -> Dict[str, List[int]]:
+    """Build lookup table: last_name -> list of player_ids from play-by-play data
+
+    Args:
+        data (pd.DataFrame): play-by-play data from stats.nba.com (v3 format)
+        team_id (int): Team ID to filter roster
+
+    Returns:
+        Dict[str, List[int]]: Dictionary mapping last names to list of player IDs
+    """
+    data.columns = [x.upper() for x in data.columns]
+    
+    # Extract all players for this team from the play-by-play data
+    team_data = data[data['TEAMID'] == team_id].copy()
+    
+    # Get unique player ID and name combinations
+    player_info = team_data[['PERSONID', 'PLAYERNAME']].drop_duplicates()
+    player_info = player_info[player_info['PERSONID'].notna()]
+    
+    # Extract last names (last word in player name)
+    player_info['LAST_NAME'] = player_info['PLAYERNAME'].str.split().str[-1].str.upper()
+    
+    # Group by last name to create lookup
+    lookup = player_info.groupby('LAST_NAME')['PERSONID'].apply(list).to_dict()
+    
+    return lookup
+
+
+def _match_lastname_to_id(lastname: str, lookup_dict: Dict[str, List[int]], 
+                          context_data: Optional[pd.DataFrame] = None) -> Optional[int]:
+    """Match last name to player ID using lookup
+
+    Args:
+        lastname (str): Player's last name to match
+        lookup_dict (Dict[str, List[int]]): Dictionary mapping last names to player IDs
+        context_data (pd.DataFrame): Optional context data for disambiguation. By default, None.
+
+    Returns:
+        Optional[int]: Player ID if found, None otherwise
+    """
+    lastname_upper = lastname.upper()
+    
+    if lastname_upper not in lookup_dict:
+        return None
+    
+    candidates = lookup_dict[lastname_upper]
+    
+    if len(candidates) == 1:
+        return candidates[0]
+    else:
+        warnings.warn(f"Multiple players with last name {lastname}: {candidates}")
+        return candidates[0]
 
 def _players_in_quater(data: pd.DataFrame, all_id: Optional[np.ndarray] = None) -> np.ndarray:
     """Getting array of PLAYER_ID players who were on court at start of quarter.
@@ -126,6 +284,176 @@ def _fill_columns(data: pd.DataFrame, all_id: Union[np.ndarray, List]) -> pd.Dat
     return data
 
 
+def _players_in_quater_v3(data: pd.DataFrame, all_id: Optional[np.ndarray] = None) -> np.ndarray:
+    """Getting array of PLAYER_ID players who were on court at start of quarter (v3 format).
+
+    Args:
+        data (pd.DataFrame): play-by-play data from stats.nba.com (v3 format)
+        all_id (np.array): Array of PLAYER_ID of all players who appeared on court in quarter. By default, None.
+
+    Returns:
+        np.array: PLAYER_ID of players on court at beginning of quarter.
+    """
+    data.columns = [x.upper() for x in data.columns]
+    
+    # Get all unique player IDs from the data
+    if all_id is None:
+        all_id = data.loc[data['PERSONID'].notna(), 'PERSONID'].unique()
+        all_id = all_id[(all_id != 0) & (all_id < 1610612737)]
+    
+    # Find substitution events
+    sub_data = data.loc[data["ACTIONTYPE"] == "Substitution"]
+    
+    # Players who went OFF court
+    sub_off = sub_data["PERSONID"].unique()
+    
+    # Build lastname lookups for both teams from play-by-play data
+    team_ids = data["TEAMID"].unique()
+    lastname_lookups = {}
+    for team_id in team_ids:
+        lastname_lookups[team_id] = _build_lastname_lookup(data, team_id)
+    
+    # Extract players who came ON court from descriptions
+    sub_on = []
+    for _, row in sub_data.iterrows():
+        incoming_name = _extract_incoming_player_v3(row["DESCRIPTION"])
+        if incoming_name:
+            # Try to match using the team's lookup
+            team_id = row["TEAMID"]
+            if team_id in lastname_lookups:
+                player_id = _match_lastname_to_id(incoming_name, lastname_lookups[team_id])
+                if player_id:
+                    sub_on.append(player_id)
+    
+    sub_on = np.unique(sub_on)
+    
+    # Remove players who subbed in but never subbed out (weren't starters)
+    all_id = all_id[~np.in1d(all_id, sub_on[~np.in1d(sub_on, sub_off)])]
+    
+    # Handle players who both subbed in AND out
+    sub_on_off = sub_on[np.in1d(sub_on, sub_off)]
+    
+    for player_id in sub_on_off:
+        # Find first time they went OFF
+        off_events = sub_data[sub_data["PERSONID"] == player_id]
+        
+        # Find first time they came ON (from descriptions)
+        on_rows = []
+        for _, row in sub_data.iterrows():
+            incoming_name = _extract_incoming_player_v3(row["DESCRIPTION"])
+            if incoming_name:
+                team_id = row["TEAMID"]
+                if team_id in lastname_lookups:
+                    matched_id = _match_lastname_to_id(incoming_name, lastname_lookups[team_id])
+                    if matched_id == player_id:
+                        on_rows.append(row)
+        
+        if len(on_rows) > 0 and len(off_events) > 0:
+            on_time = min([r["PCTIMESTRING"] for r in on_rows])
+            off_time = np.min(off_events["PCTIMESTRING"])
+            
+            if off_time > on_time:
+                all_id = all_id[~np.in1d(all_id, player_id)]
+            elif off_time == on_time:
+                on_event_num = min([r["ACTIONNUMBER"] for r in on_rows])
+                off_event_num = np.min(off_events["ACTIONNUMBER"])
+                if off_event_num > on_event_num:
+                    all_id = all_id[~np.in1d(all_id, player_id)]
+    
+    return all_id
+
+
+def _sort_players_v3(data: pd.DataFrame, all_id: np.ndarray) -> List:
+    """Sorting players on court by teams (first away team, then home team) for v3 format.
+
+    Args:
+        data (pd.DataFrame): play-by-play data from stats.nba.com (v3 format)
+        all_id: unsorted by teams array of PLAYER_ID
+
+    Returns:
+        list: sorted by teams (first away team, then home team) array of PLAYER_ID of players
+        on court at beginning of quarter.
+    """
+    data.columns = [x.upper() for x in data.columns]
+    
+    # Get the two team IDs
+    team_ids = data["TEAMID"].unique()
+    
+    if len(team_ids) != 2:
+        # Fallback: return unsorted if not exactly 2 teams
+        return [int(x) for x in all_id]
+    
+    # Determine away vs home team (away team typically appears first in data)
+    first_team = data.iloc[0]["TEAMID"]
+    away_team = first_team
+    home_team = team_ids[team_ids != away_team][0]
+    
+    # Sort players by team
+    away_players = []
+    home_players = []
+    
+    for player_id in all_id:
+        # Find which team this player belongs to
+        player_data = data[data["PERSONID"] == player_id]
+        if len(player_data) > 0:
+            player_team = player_data.iloc[0]["TEAMID"]
+            if player_team == away_team:
+                away_players.append(int(player_id))
+            elif player_team == home_team:
+                home_players.append(int(player_id))
+    
+    # Return away team first, then home team
+    return away_players + home_players
+
+
+def _fill_columns_v3(data: pd.DataFrame, all_id: Union[np.ndarray, List]) -> pd.DataFrame:
+    """Adding columns with PLAYER_ID on court for v3 format.
+
+    Args:
+        data (pd.DataFrame): play-by-play data from stats.nba.com (v3 format)
+        all_id (np.array): sorted by teams (before away team, after home team) array of PLAYER_ID of players
+        on court at beginning of quarter.
+
+    Returns:
+        pd.DataFrame: play-by-play data with PLAYER_ID on court
+    """
+    data.columns = [x.upper() for x in data.columns]
+    
+    # Build lastname lookups for both teams from play-by-play data
+    team_ids = data["TEAMID"].unique()
+    lastname_lookups = {}
+    for team_id in team_ids:
+        lastname_lookups[team_id] = _build_lastname_lookup(data, team_id)
+    
+    for i in range(1, 11):
+        data.loc[:, "PLAYER" + str(i)] = all_id[i - 1]
+        
+        # Find substitutions where current player goes OFF
+        subs = data.loc[(data["ACTIONTYPE"] == "Substitution") & 
+                       (data["PERSONID"] == data["PLAYER" + str(i)])]
+        
+        for sub_idx in subs.index:
+            sub_row = data.loc[sub_idx]
+            
+            # Extract incoming player from description
+            incoming_name = _extract_incoming_player_v3(sub_row["DESCRIPTION"])
+            
+            player_on = None
+            if incoming_name:
+                # Match to player ID using team's lookup
+                team_id = sub_row["TEAMID"]
+                if team_id in lastname_lookups:
+                    player_on = _match_lastname_to_id(incoming_name, lastname_lookups[team_id])
+            
+            if player_on:
+                # Update from this substitution point forward
+                data.loc[sub_idx:, "PLAYER" + str(i)] = player_on
+            # If we can't identify the incoming player, leave the column as is
+            # This prevents infinite loops
+    
+    return data
+
+
 def players_on_court(data: pd.DataFrame, **kwargs: Dict[str, float]) -> pd.DataFrame:
     """Adding players on court to play-by-play data from stats.nba.com
 
@@ -136,39 +464,97 @@ def players_on_court(data: pd.DataFrame, **kwargs: Dict[str, float]) -> pd.DataF
     Returns:
         pd.DataFrame: play-by-play data with players on court
     """
-    args = kwargs
+    args = kwargs  # ADD THIS LINE - missing variable assignment
+    
+    # Normalize column names to uppercase for consistency
+    data = data.copy()
     data.columns = [x.upper() for x in data.columns]
-    if isinstance(data["PCTIMESTRING"][0], str):
+    
+    # Detect API version
+    version = _detect_pbp_version(data)
+    
+    # Normalize time format to seconds
+    if "CLOCK" in data.columns:
+        # v3 format: convert PT12M00.00S -> 12:00, then add to dataframe before converting to seconds
+        data["PCTIMESTRING"] = _convert_clock_to_pcttimestamp(data, "CLOCK")
+        # Now convert the time strings to seconds using the full dataframe
         data["PCTIMESTRING"] = _convert_timestring_to_second(data, "PCTIMESTRING")
+    elif "PCTIMESTRING" in data.columns and isinstance(data["PCTIMESTRING"].iloc[0], str):
+        # v2 format: convert 12:00 -> seconds
+        data["PCTIMESTRING"] = _convert_timestring_to_second(data, "PCTIMESTRING")
+    else:
+        # Already in numeric format, do nothing
+        pass
+    
+    # Determine game_id for API calls
+    if "GAME_ID" in data.columns:
+        game_id = args.get("game_id", "00" + str(data.GAME_ID.unique()[0]))
+    elif "GAMEID" in data.columns:
+        game_id = args.get("game_id", "00" + str(data.GAMEID.unique()[0]))
+    else:
+        game_id = args.get("game_id", None)
+    
     d = dict()
     for period in data["PERIOD"].unique():
         df = data.loc[data["PERIOD"] == period]
-        all_id = _players_in_quater(df)
-        if len(all_id) == 10:
-            all_id = _sort_players(df, all_id)
-            d[period] = _fill_columns(df, all_id)
+        
+        # Dispatch to v2 or v3 implementation
+        if version == "v3":
+            all_id = _players_in_quater_v3(df)
+            if len(all_id) == 10:
+                all_id = _sort_players_v3(df, all_id)
+                d[period] = _fill_columns_v3(df, all_id)
+            else:
+                # Fallback: use boxscore API to get all players
+                retry = 0
+                bx = ""
+                while retry < args.get("retry", 5):
+                    try:
+                        bx = boxscoretraditionalv2.BoxScoreTraditionalV2(
+                            game_id=game_id,
+                            start_period=str(period),
+                            end_period=str(period),
+                            range_type=args.get("range_type", "1"),
+                            timeout=args.get("timeout", 10)
+                        )
+                        break
+                    except ConnectionError as e:
+                        bx = e
+                        retry += 1
+                if not isinstance(bx, boxscoretraditionalv2.BoxScoreTraditionalV2):
+                    raise ConnectionError(bx)
+                player_stats = bx.player_stats.get_data_frame()
+                all_id = np.array([player_stats.PLAYER_ID]).ravel()
+                all_id = _players_in_quater_v3(df, all_id)
+                d[period] = _fill_columns_v3(df, all_id)
         else:
-            retry = 0
-            bx = ""
-            while retry < args.get("retry", 5):
-                try:
-                    bx = boxscoretraditionalv2.BoxScoreTraditionalV2(
-                        game_id=args.get("game_id", "00" + str(df.GAME_ID.unique()[0])),
-                        start_period=args.get("start_period", str(period)),
-                        end_period=args.get("end_period", str(period)),
-                        range_type=args.get("range_type", "1"),
-                        timeout=args.get("timeout", 10)
-                    )
-                    break
-                except ConnectionError as e:
-                    bx = e
-                    retry += 1
-            if not isinstance(bx, boxscoretraditionalv2.BoxScoreTraditionalV2):
-                raise ConnectionError(bx)
-            player_stats = bx.player_stats.get_data_frame()
-            all_id = np.array([player_stats.PLAYER_ID]).ravel()
-            all_id = _players_in_quater(df, all_id)
-            d[period] = _fill_columns(df, all_id)
+            # v2 implementation
+            all_id = _players_in_quater(df)
+            if len(all_id) == 10:
+                all_id = _sort_players(df, all_id)
+                d[period] = _fill_columns(df, all_id)
+            else:
+                retry = 0
+                bx = ""
+                while retry < args.get("retry", 5):
+                    try:
+                        bx = boxscoretraditionalv2.BoxScoreTraditionalV2(
+                            game_id=game_id,
+                            start_period=str(period),
+                            end_period=str(period),
+                            range_type=args.get("range_type", "1"),
+                            timeout=args.get("timeout", 10)
+                        )
+                        break
+                    except ConnectionError as e:
+                        bx = e
+                        retry += 1
+                if not isinstance(bx, boxscoretraditionalv2.BoxScoreTraditionalV2):
+                    raise ConnectionError(bx)
+                player_stats = bx.player_stats.get_data_frame()
+                all_id = np.array([player_stats.PLAYER_ID]).ravel()
+                all_id = _players_in_quater(df, all_id)
+                d[period] = _fill_columns(df, all_id)
 
     return pd.concat(d, axis=0, ignore_index=True).rename(columns={
         "PLAYER1": 'AWAY_PLAYER1',
